@@ -1,4 +1,4 @@
-name: Build dux-qt-base - Zen 3
+name: Build dux-qt-runtime - Zen 3
 
 on:
   workflow_dispatch:
@@ -14,11 +14,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: dux-qt-base-release
+  group: dux-qt-runtime-release
   cancel-in-progress: false
 
 env:
-  UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-qt-base.git
+  UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-qt-runtime.git
 
 jobs:
   check:
@@ -62,7 +62,7 @@ jobs:
           echo "Upstream: $COMMIT ($SHORT) | Skip: $SKIP"
 
   build:
-    name: Build dux-qt-base (znver3 / Fat LTO)
+    name: Build dux-qt-runtime (znver3 / Fat LTO)
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
@@ -94,8 +94,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/builder/.cache/ccache
-          key: dux-qt-base-ccache-znver3-o2-fatlto-${{ needs.check.outputs.commit }}
+          key: dux-qt-runtime-ccache-znver3-o2-fatlto-${{ needs.check.outputs.commit }}
           restore-keys: |
+            dux-qt-runtime-ccache-znver3-o2-fatlto-
             dux-qt-base-ccache-znver3-o2-fatlto-
 
       - name: Pre-clone upstream and create PKGBUILD
@@ -103,9 +104,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /home/builder/pkg/src/dux-qt-base
-          git -C /home/builder/pkg/src/dux-qt-base checkout --detach "$UPSTREAM_COMMIT"
-          git -C /home/builder/pkg/src/dux-qt-base submodule update --init --recursive --depth 1
+          git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /home/builder/pkg/src/dux-qt-runtime
+          git -C /home/builder/pkg/src/dux-qt-runtime checkout --detach "$UPSTREAM_COMMIT"
+          git -C /home/builder/pkg/src/dux-qt-runtime submodule update --init --recursive --depth 1
 
           cat > /home/builder/.makepkg.conf <<'EOF'
           PACKAGER="Ravi Kishor <github@ravi>"
@@ -115,12 +116,12 @@ jobs:
           EOF
 
           cat > /home/builder/pkg/PKGBUILD <<'EOF'
-          pkgname=dux-qt-base
+          pkgname=dux-qt-runtime
           pkgver=0.0.0
           pkgrel=1
-          pkgdesc="Quickshell runtime built as a shared library (libdux-qt-base.so, Zen 3 / 5600GT / Fat LTO)"
+          pkgdesc="Quickshell runtime built as a shared library (libdux-qt-runtime.so, Zen 3 / 5600GT / Fat LTO)"
           arch=(x86_64)
-          url="https://github.com/duxlabs-dev/dux-qt-base"
+          url="https://github.com/duxlabs-dev/dux-qt-runtime"
           license=(LGPL-3.0-only)
           options=(!debug !lto !docs !libtool !staticlibs strip)
 
@@ -132,7 +133,7 @@ jobs:
           )
 
           pkgver() {
-            cd "$srcdir/dux-qt-base"
+            cd "$srcdir/dux-qt-runtime"
             if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
               git describe --long --tags --abbrev=7 | sed 's/^v//;s/-/.r/;s/-/./'
             else
@@ -141,7 +142,7 @@ jobs:
           }
 
           build() {
-            cd "$srcdir/dux-qt-base"
+            cd "$srcdir/dux-qt-runtime"
 
             # Prevent Arch's default makepkg flags (including Intel CET -fcf-protection) from leaking in
             unset CFLAGS CXXFLAGS LDFLAGS
@@ -173,7 +174,7 @@ jobs:
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
               -DCRASH_HANDLER=OFF \
-              -DDISTRIBUTOR="GitHub Actions (dux-qt-base znver3 fat-lto)" \
+              -DDISTRIBUTOR="GitHub Actions (dux-qt-runtime znver3 fat-lto)" \
               -DGIT_REVISION="$(git rev-parse HEAD)" \
               -DCMAKE_C_FLAGS="$_cflags" \
               -DCMAKE_CXX_FLAGS="$_cxxflags" \
@@ -194,16 +195,16 @@ jobs:
               qt6-wayland wayland
             )
             optdepends=('qt6-svg: svg images and icons')
-            provides=(quickshell dux-qt-base)
-            conflicts=(dux-qt-base-git dux-qt-base-git-devel dux-qt-base-bin)
-            replaces=(dux-qt-base-git dux-qt-base-git-devel)
+            provides=(quickshell dux-qt-runtime dux-qt-base)
+            conflicts=(dux-qt-runtime-git dux-qt-runtime-git-devel dux-qt-runtime-bin dux-qt-base dux-qt-base-git dux-qt-base-git-devel dux-qt-base-bin)
+            replaces=(dux-qt-runtime-git dux-qt-runtime-git-devel dux-qt-base dux-qt-base-git dux-qt-base-git-devel)
 
-            cd "$srcdir/dux-qt-base"
+            cd "$srcdir/dux-qt-runtime"
             DESTDIR="$pkgdir" cmake --install build
 
             # runtime = .so.0 + .so.<version> only
             rm -rf "$pkgdir/usr/include" "$pkgdir/usr/lib/pkgconfig"
-            rm -f "$pkgdir/usr/lib/libdux-qt-base.so"
+            rm -f "$pkgdir/usr/lib/libdux-qt-runtime.so"
           }
           EOF
 
@@ -212,10 +213,10 @@ jobs:
       - name: Show build flags
         shell: bash
         run: |
-          echo "yml-version: gcc-o2-znver3-fatlto-5600gt-v12"
+          echo "yml-version: gcc-o2-znver3-fatlto-5600gt-v13-runtime"
           grep -nE 'march|flto|FLAGS_RELEASE|INTERPROCEDURAL|CRASH_HANDLER|options=' /home/builder/pkg/PKGBUILD || true
 
-      - name: Build dux-qt-base package
+      - name: Build dux-qt-runtime package
         shell: bash
         run: |
           set -euo pipefail
@@ -237,16 +238,16 @@ jobs:
           mkdir -p release
           cp /home/builder/pkg/*.pkg.tar.zst release/
 
-          RUNTIME_PKG="$(ls release/dux-qt-base-*.pkg.tar.zst | head -n1)"
+          RUNTIME_PKG="$(ls release/dux-qt-runtime-*.pkg.tar.zst | head -n1)"
           VERSION="$(pacman -Qp "$RUNTIME_PKG" | awk '{print $2}')"
 
-          bsdtar -tf "$RUNTIME_PKG" | grep -E 'libdux-qt-base\.so'
+          bsdtar -tf "$RUNTIME_PKG" | grep -E 'libdux-qt-runtime\.so'
 
           VERIFY_DIR=/home/builder/verify
           rm -rf "$VERIFY_DIR"
           mkdir -p "$VERIFY_DIR"
           bsdtar -xf "$RUNTIME_PKG" -C "$VERIFY_DIR"
-          SO_FILE="$(find "$VERIFY_DIR/usr/lib" -maxdepth 1 -type f -name 'libdux-qt-base.so.*' | head -n1)"
+          SO_FILE="$(find "$VERIFY_DIR/usr/lib" -maxdepth 1 -type f -name 'libdux-qt-runtime.so.*' | head -n1)"
           test -n "$SO_FILE"
 
           echo "Library & package sizes:"
@@ -274,14 +275,14 @@ jobs:
           TAG: ${{ steps.pkg.outputs.version }}-znver3
         run: |
           gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null \
-            | grep -E '^dux-qt-base-git|-devel-' \
+            | grep -E '^dux-qt-runtime-git|^dux-qt-base|-devel-' \
             | while read -r a; do gh release delete-asset "$TAG" "$a" -y; done || true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.pkg.outputs.version }}-znver3
-          name: dux-qt-base ${{ steps.pkg.outputs.version }} (znver3)
+          name: dux-qt-runtime ${{ steps.pkg.outputs.version }} (znver3)
           files: |
             release/*.pkg.tar.zst
             release/*.sha256
