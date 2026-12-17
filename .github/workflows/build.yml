@@ -174,9 +174,9 @@ jobs:
               -DCMAKE_INSTALL_LIBDIR=lib \
               -DCMAKE_C_COMPILER=clang \
               -DCMAKE_CXX_COMPILER=clang++ \
-              -DCMAKE_AR=llvm-ar \
-              -DCMAKE_RANLIB=llvm-ranlib \
-              -DCMAKE_NM=llvm-nm \
+              -DCMAKE_AR=/usr/bin/llvm-ar \
+              -DCMAKE_RANLIB=/usr/bin/llvm-ranlib \
+              -DCMAKE_NM=/usr/bin/llvm-nm \
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
               -DCRASH_HANDLER=OFF \
