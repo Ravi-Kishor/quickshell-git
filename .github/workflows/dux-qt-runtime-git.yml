@@ -62,7 +62,7 @@ jobs:
           echo "Upstream: $COMMIT ($SHORT) | Skip: $SKIP"
 
   build:
-    name: Build dux-qt-runtime (znver3 / Fat LTO)
+    name: Build dux-qt-runtime (znver3 / Clang Full LTO + ICF)
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
@@ -80,6 +80,7 @@ jobs:
           pacman -Syu --noconfirm --noprogressbar
           pacman -S --noconfirm --needed --noprogressbar \
             base-devel git curl sudo github-cli zstd ccache \
+            clang lld llvm \
             cmake ninja pkgconf cli11 \
             qt6-base qt6-declarative qt6-svg qt6-wayland qt6-shadertools \
             spirv-tools wayland wayland-protocols \
@@ -94,10 +95,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/builder/.cache/ccache
-          key: dux-qt-runtime-ccache-znver3-o2-fatlto-${{ needs.check.outputs.commit }}
+          key: dux-qt-runtime-ccache-clang-lld-znver3-o2-fulllto-${{ needs.check.outputs.commit }}
           restore-keys: |
-            dux-qt-runtime-ccache-znver3-o2-fatlto-
-            dux-qt-base-ccache-znver3-o2-fatlto-
+            dux-qt-runtime-ccache-clang-lld-znver3-o2-fulllto-
 
       - name: Pre-clone upstream and create PKGBUILD
         shell: bash
@@ -119,13 +119,14 @@ jobs:
           pkgname=dux-qt-runtime
           pkgver=0.0.0
           pkgrel=1
-          pkgdesc="Quickshell runtime built as a shared library (libdux-qt-runtime.so, Zen 3 / 5600GT / Fat LTO)"
+          pkgdesc="Quickshell runtime built as a shared library (libdux-qt-runtime.so, Zen 3 / 5600GT / Clang Full LTO + ICF)"
           arch=(x86_64)
           url="https://github.com/duxlabs-dev/dux-qt-runtime"
           license=(LGPL-3.0-only)
           options=(!debug !lto !docs !libtool !staticlibs strip)
 
           makedepends=(
+            clang lld llvm
             cmake ninja pkgconf cli11 git
             qt6-base qt6-declarative qt6-wayland qt6-shadertools qt6-svg
             spirv-tools wayland wayland-protocols vulkan-headers
@@ -147,23 +148,24 @@ jobs:
             # Prevent Arch's default makepkg flags (including Intel CET -fcf-protection) from leaking in
             unset CFLAGS CXXFLAGS LDFLAGS
 
-            # Ryzen 5 5600GT (Zen 3 / Cezanne) + Monolithic ("Fat") GCC LTO:
-            # - -O2 + single-partition LTO (-flto-partition=one): full cross-TU inlining,
-            #   devirtualization, and dead-code removal while keeping hot code inside L1i/L3
-            # - -fno-fat-lto-objects: emits slim GIMPLE IR (faster compile & smaller ccache)
-            # - -fdevirtualize-at-ltrans -fno-semantic-interposition: devirtualizes Qt C++ calls across LTO
+            # Ryzen 5 5600GT (Zen 3 / Cezanne) + Clang Full LTO + lld ICF:
+            # - -O2 + -flto=full: full cross-TU inlining and dead-code removal while staying L1i/L3-friendly
+            # - -pthread: keeps Clang PCH consistent with glib2/polkit targets
+            # - -Wl,--icf=safe: deduplicates identical Qt6/C++ template & MOC functions (smaller .so & lower RSS)
+            # - -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT: compiles out Qt debug/info strings & branches
+            # - -fno-ident -fmerge-all-constants: trims .comment and merges identical .rodata constants
             # - -fvisibility-inlines-hidden: trims Qt template/inline exports from .dynsym
             # - -fcf-protection=none: avoids useless Intel CET endbr64 padding on Zen 3
-            _cflags="-O2 -g0 -pipe -march=znver3 -mtune=znver3 -fcf-protection=none \
-              -flto -fno-fat-lto-objects \
-              -fno-plt -fno-semantic-interposition -fdevirtualize-at-ltrans \
-              -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections"
+            _cflags="-O2 -g0 -pipe -pthread -march=znver3 -mtune=znver3 -fcf-protection=none \
+              -flto=full -fno-plt -fno-semantic-interposition \
+              -fno-math-errno -fno-trapping-math -fno-ident -fmerge-all-constants \
+              -ffunction-sections -fdata-sections"
 
             _cxxflags="${_cflags} -fvisibility-inlines-hidden"
 
-            _ldflags="-O2 -march=znver3 -mtune=znver3 \
-              -flto -flto-partition=one -fdevirtualize-at-ltrans \
-              -Wl,-O1 -Wl,--as-needed -Wl,--gc-sections -Wl,--sort-common \
+            _ldflags="-fuse-ld=lld -O2 -march=znver3 -mtune=znver3 \
+              -flto=full -Wl,--lto-O2 -Wl,-O2 -Wl,--icf=safe \
+              -Wl,--as-needed -Wl,--gc-sections -Wl,--sort-common \
               -Wl,--hash-style=gnu -Wl,-Bsymbolic-functions -Wl,-z,pack-relative-relocs \
               -Wl,-z,relro -Wl,-z,now -Wl,-s"
 
@@ -171,19 +173,23 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr \
               -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_C_COMPILER=clang \
+              -DCMAKE_CXX_COMPILER=clang++ \
+              -DCMAKE_AR=/usr/bin/llvm-ar \
+              -DCMAKE_RANLIB=/usr/bin/llvm-ranlib \
+              -DCMAKE_NM=/usr/bin/llvm-nm \
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
               -DCRASH_HANDLER=OFF \
-              -DDISTRIBUTOR="GitHub Actions (dux-qt-runtime znver3 fat-lto)" \
+              -DDISTRIBUTOR="GitHub Actions (dux-qt-runtime znver3 clang-fulllto-icf)" \
               -DGIT_REVISION="$(git rev-parse HEAD)" \
               -DCMAKE_C_FLAGS="$_cflags" \
               -DCMAKE_CXX_FLAGS="$_cxxflags" \
-              -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG" \
-              -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG" \
+              -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT" \
+              -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT" \
               -DCMAKE_SHARED_LINKER_FLAGS="$_ldflags" \
               -DCMAKE_MODULE_LINKER_FLAGS="$_ldflags" \
-              -DCMAKE_EXE_LINKER_FLAGS="$_ldflags" \
-              -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+              -DCMAKE_EXE_LINKER_FLAGS="$_ldflags"
 
             cmake --build build --parallel "$(nproc)"
           }
@@ -213,8 +219,8 @@ jobs:
       - name: Show build flags
         shell: bash
         run: |
-          echo "yml-version: gcc-o2-znver3-fatlto-5600gt-v13-runtime"
-          grep -nE 'march|flto|FLAGS_RELEASE|INTERPROCEDURAL|CRASH_HANDLER|options=' /home/builder/pkg/PKGBUILD || true
+          echo "yml-version: clang-lld-o2-znver3-fulllto-icf-5600gt-v14-runtime"
+          grep -nE 'march|flto|icf|FLAGS_RELEASE|CRASH_HANDLER|options=' /home/builder/pkg/PKGBUILD || true
 
       - name: Build dux-qt-runtime package
         shell: bash
@@ -256,8 +262,8 @@ jobs:
           echo "ELF hardening & RELR relocations:"
           readelf -d "$SO_FILE" | grep -E 'RELR|BIND_NOW|SYMBOLIC' || true
 
-          if readelf -S "$SO_FILE" | grep -q '\.gnu\.lto_'; then
-            echo "ERROR: Unfinalized LTO sections leaked into shared library."
+          if readelf -S "$SO_FILE" | grep -Eq '\.(gnu\.lto_|llvmbc)'; then
+            echo "ERROR: Unfinalized LTO bitcode/sections leaked into shared library."
             exit 1
           fi
 
