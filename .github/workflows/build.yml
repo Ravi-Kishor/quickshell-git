@@ -150,12 +150,13 @@ jobs:
 
             # Ryzen 5 5600GT (Zen 3 / Cezanne) + Clang Full LTO + lld ICF:
             # - -O2 + -flto=full: full cross-TU inlining and dead-code removal while staying L1i/L3-friendly
+            # - -pthread: keeps Clang PCH consistent with glib2/polkit targets
             # - -Wl,--icf=safe: deduplicates identical Qt6/C++ template & MOC functions (smaller .so & lower RSS)
             # - -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT: compiles out Qt debug/info strings & branches
             # - -fno-ident -fmerge-all-constants: trims .comment and merges identical .rodata constants
             # - -fvisibility-inlines-hidden: trims Qt template/inline exports from .dynsym
             # - -fcf-protection=none: avoids useless Intel CET endbr64 padding on Zen 3
-            _cflags="-O2 -g0 -pipe -march=znver3 -mtune=znver3 -fcf-protection=none \
+            _cflags="-O2 -g0 -pipe -pthread -march=znver3 -mtune=znver3 -fcf-protection=none \
               -flto=full -fno-plt -fno-semantic-interposition \
               -fno-math-errno -fno-trapping-math -fno-ident -fmerge-all-constants \
               -ffunction-sections -fdata-sections"
