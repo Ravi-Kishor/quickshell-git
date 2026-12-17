@@ -1,145 +1,298 @@
-name: Build dux-qt-base (Zen3)
+name: Build dux-qt-runtime - Zen 3
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if a release for the current upstream commit exists"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: write
 
-on:
-  workflow_dispatch:
-  schedule:
-    #- cron: "0 */12 * * *"
+concurrency:
+  group: dux-qt-runtime-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/duxlabs-dev/dux-qt-runtime.git
 
 jobs:
+  check:
+    name: Resolve upstream and skip if already released
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      short: ${{ steps.resolve.outputs.short }}
+      skip: ${{ steps.resolve.outputs.skip }}
+    steps:
+      - name: Resolve upstream HEAD and check for existing release
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+
+          COMMIT="$(git ls-remote "$UPSTREAM_REPO" refs/heads/master | awk '{print $1}')"
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "ERROR: could not resolve upstream master HEAD"
+            exit 1
+          }
+
+          SHORT="${COMMIT:0:7}"
+          SKIP=false
+
+          # Match both "<ver>.<short>-1-znver3" and "<ver>.<short>-znver3"
+          if [[ "$FORCE" != "true" ]] && \
+             gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName -q '.[].tagName' \
+             | grep -Eq "${SHORT}(-[0-9]+)?-znver3"; then
+            SKIP=true
+          fi
+
+          {
+            echo "commit=$COMMIT"
+            echo "short=$SHORT"
+            echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream: $COMMIT ($SHORT) | Skip: $SKIP"
+
   build:
+    name: Build dux-qt-runtime (znver3 / Clang Full LTO + ICF)
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
+    env:
+      UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
 
     steps:
-      - name: Init system
+      - name: Update system and install dependencies
+        shell: bash
         run: |
-          pacman-key --init
-          pacman -Syu --noconfirm
-          pacman -S --noconfirm base-devel git sudo curl clang lld gawk
+          set -euo pipefail
+          pacman -Sy --noconfirm --noprogressbar archlinux-keyring
+          pacman -Syu --noconfirm --noprogressbar
+          pacman -S --noconfirm --needed --noprogressbar \
+            base-devel git curl sudo github-cli zstd ccache \
+            clang lld llvm \
+            cmake ninja pkgconf cli11 \
+            qt6-base qt6-declarative qt6-svg qt6-wayland qt6-shadertools \
+            spirv-tools wayland wayland-protocols \
+            libdrm libxkbcommon libxcb libpipewire pipewire \
+            mesa libglvnd vulkan-headers vulkan-icd-loader \
+            pam polkit glib2
 
-      - name: Add CachyOS repositories
-        run: |
-          curl -fsSL https://mirror.cachyos.org/cachyos-repo.tar.xz -o /tmp/cachyos-repo.tar.xz
-          tar -xf /tmp/cachyos-repo.tar.xz -C /tmp
-          cd /tmp/cachyos-repo
-          yes | ./cachyos-repo.sh
-          pacman -Syu --noconfirm
-
-      - name: Set parallel build and disable debug packages
-        run: |
-          sed -i 's/^#MAKEFLAGS=.*/MAKEFLAGS="-j$(nproc)"/' /etc/makepkg.conf
-          sed -i 's/^OPTIONS=.*/OPTIONS=(strip !debug)/' /etc/makepkg.conf
-
-      - name: Install dependencies
-        run: |
-          pacman -S --noconfirm \
-            cpptrace cmake ninja cli11 qt6-base qt6-declarative qt6-svg \
-            qt6-wayland qt6-shadertools spirv-tools wayland-protocols \
-            jemalloc libdrm libglvnd libpipewire libxcb mesa pam polkit \
-            vulkan-headers libdwarf zstd
-
-      - name: Create builder user
-        run: |
           useradd -m builder
-          echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          install -d -o builder -g builder /home/builder/pkg /home/builder/.cache/ccache
 
-      - name: Create PKGBUILD
+      - name: Cache ccache for faster C++/Qt6 rebuilds
+        uses: actions/cache@v4
+        with:
+          path: /home/builder/.cache/ccache
+          key: dux-qt-runtime-ccache-clang-lld-znver3-o2-fulllto-${{ needs.check.outputs.commit }}
+          restore-keys: |
+            dux-qt-runtime-ccache-clang-lld-znver3-o2-fulllto-
+
+      - name: Pre-clone upstream and create PKGBUILD
+        shell: bash
         run: |
-          cat << 'EOF' > /home/builder/PKGBUILD
-          pkgname=dux-qt-base
+          set -euo pipefail
+
+          git clone --filter=blob:none --no-checkout "$UPSTREAM_REPO" /home/builder/pkg/src/dux-qt-runtime
+          git -C /home/builder/pkg/src/dux-qt-runtime checkout --detach "$UPSTREAM_COMMIT"
+          git -C /home/builder/pkg/src/dux-qt-runtime submodule update --init --recursive --depth 1
+
+          cat > /home/builder/.makepkg.conf <<'EOF'
+          PACKAGER="Ravi Kishor <github@ravi>"
+          MAKEFLAGS="-j$(nproc)"
+          COMPRESSZST=(zstd -c -T0 --ultra -20 -)
+          PKGEXT='.pkg.tar.zst'
+          EOF
+
+          cat > /home/builder/pkg/PKGBUILD <<'EOF'
+          pkgname=dux-qt-runtime
           pkgver=0.0.0
           pkgrel=1
-          pkgdesc="QtQuick desktop shell toolkit (dux-qt-base)"
+          pkgdesc="Quickshell runtime built as a shared library (libdux-qt-runtime.so, Zen 3 / 5600GT / Clang Full LTO + ICF)"
           arch=(x86_64)
-          url="https://git.outfoxxed.me/quickshell/quickshell"
+          url="https://github.com/duxlabs-dev/dux-qt-runtime"
           license=(LGPL-3.0-only)
-
-          provides=(quickshell quickshell-git dux-qt-base)
-          conflicts=(quickshell quickshell-git)
-
-          depends=(
-            cpptrace gcc-libs glibc hicolor-icon-theme jemalloc
-            libdrm libglvnd libpipewire libxcb mesa pam
-            qt6-base qt6-declarative qt6-svg qt6-wayland wayland
-          )
+          options=(!debug !lto !docs !libtool !staticlibs strip)
 
           makedepends=(
-            cli11 cmake ninja qt6-shadertools spirv-tools
-            wayland-protocols git vulkan-headers
+            clang lld llvm
+            cmake ninja pkgconf cli11 git
+            qt6-base qt6-declarative qt6-wayland qt6-shadertools qt6-svg
+            spirv-tools wayland wayland-protocols vulkan-headers
+            libdrm libxkbcommon libxcb libpipewire mesa libglvnd pam polkit glib2
           )
 
-          source=("git+https://git.outfoxxed.me/quickshell/quickshell.git")
-          sha256sums=('SKIP')
-
           pkgver() {
-            cd quickshell
-            git describe --long --tags --abbrev=7 2>/dev/null \
-              | sed 's/^v//;s/-/.r/;s/-/./' \
-              || printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+            cd "$srcdir/dux-qt-runtime"
+            if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+              git describe --long --tags --abbrev=7 | sed 's/^v//;s/-/.r/;s/-/./'
+            else
+              printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+            fi
           }
 
           build() {
-            cd "$srcdir/quickshell"
-            rm -rf build
+            cd "$srcdir/dux-qt-runtime"
 
-            export CC=clang
-            export CXX=clang++
+            # Prevent Arch's default makepkg flags (including Intel CET -fcf-protection) from leaking in
+            unset CFLAGS CXXFLAGS LDFLAGS
 
-            export CFLAGS="-O2 -march=znver3 -mtune=znver3 -pipe"
-            export CXXFLAGS="$CFLAGS"
-            export LDFLAGS="-Wl,-O1,--as-needed"
+            # Ryzen 5 5600GT (Zen 3 / Cezanne) + Clang Full LTO + lld ICF:
+            # - -O2 + -flto=full: full cross-TU inlining and dead-code removal while staying L1i/L3-friendly
+            # - -Wl,--icf=safe: deduplicates identical Qt6/C++ template & MOC functions (smaller .so & lower RSS)
+            # - -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT: compiles out Qt debug/info strings & branches
+            # - -fno-ident -fmerge-all-constants: trims .comment and merges identical .rodata constants
+            # - -fvisibility-inlines-hidden: trims Qt template/inline exports from .dynsym
+            # - -fcf-protection=none: avoids useless Intel CET endbr64 padding on Zen 3
+            _cflags="-O2 -g0 -pipe -march=znver3 -mtune=znver3 -fcf-protection=none \
+              -flto=full -fno-plt -fno-semantic-interposition \
+              -fno-math-errno -fno-trapping-math -fno-ident -fmerge-all-constants \
+              -ffunction-sections -fdata-sections"
+
+            _cxxflags="${_cflags} -fvisibility-inlines-hidden"
+
+            _ldflags="-fuse-ld=lld -O2 -march=znver3 -mtune=znver3 \
+              -flto=full -Wl,--lto-O2 -Wl,-O2 -Wl,--icf=safe \
+              -Wl,--as-needed -Wl,--gc-sections -Wl,--sort-common \
+              -Wl,--hash-style=gnu -Wl,-Bsymbolic-functions -Wl,-z,pack-relative-relocs \
+              -Wl,-z,relro -Wl,-z,now -Wl,-s"
 
             cmake -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_INSTALL_LIBDIR=lib \
               -DCMAKE_C_COMPILER=clang \
               -DCMAKE_CXX_COMPILER=clang++ \
-              -DCMAKE_C_FLAGS="$CFLAGS" \
-              -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
-              -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
-              -DCMAKE_INSTALL_PREFIX=/usr \
-              -DINSTALL_QML_PREFIX=lib/qt6/qml
+              -DCMAKE_AR=llvm-ar \
+              -DCMAKE_RANLIB=llvm-ranlib \
+              -DCMAKE_NM=llvm-nm \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DCRASH_HANDLER=OFF \
+              -DDISTRIBUTOR="GitHub Actions (dux-qt-runtime znver3 clang-fulllto-icf)" \
+              -DGIT_REVISION="$(git rev-parse HEAD)" \
+              -DCMAKE_C_FLAGS="$_cflags" \
+              -DCMAKE_CXX_FLAGS="$_cxxflags" \
+              -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT" \
+              -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG -DQT_NO_DEBUG_OUTPUT -DQT_NO_INFO_OUTPUT" \
+              -DCMAKE_SHARED_LINKER_FLAGS="$_ldflags" \
+              -DCMAKE_MODULE_LINKER_FLAGS="$_ldflags" \
+              -DCMAKE_EXE_LINKER_FLAGS="$_ldflags"
 
-            cmake --build build -j$(nproc)
+            cmake --build build --parallel "$(nproc)"
           }
 
           package() {
-            cd "$srcdir/quickshell"
+            depends=(
+              gcc-libs glibc libdrm libxkbcommon libxcb libpipewire
+              libglvnd mesa pam polkit glib2 qt6-base qt6-declarative
+              qt6-wayland wayland
+            )
+            optdepends=('qt6-svg: svg images and icons')
+            provides=(quickshell dux-qt-runtime dux-qt-base)
+            conflicts=(dux-qt-runtime-git dux-qt-runtime-git-devel dux-qt-runtime-bin dux-qt-base dux-qt-base-git dux-qt-base-git-devel dux-qt-base-bin)
+            replaces=(dux-qt-runtime-git dux-qt-runtime-git-devel dux-qt-base dux-qt-base-git dux-qt-base-git-devel)
+
+            cd "$srcdir/dux-qt-runtime"
             DESTDIR="$pkgdir" cmake --install build
+
+            # runtime = .so.0 + .so.<version> only
+            rm -rf "$pkgdir/usr/include" "$pkgdir/usr/lib/pkgconfig"
+            rm -f "$pkgdir/usr/lib/libdux-qt-runtime.so"
           }
           EOF
 
-      - name: Build package
-        run: |
           chown -R builder:builder /home/builder
-          su builder -c "
-            export PACKAGER='Ravi Kishor <github@ravi>'
-            cd /home/builder && rm -rf src pkg && makepkg -s --noconfirm --needed
-          "
 
-      - name: Prepare release
-        id: pkg
+      - name: Show build flags
+        shell: bash
         run: |
+          echo "yml-version: clang-lld-o2-znver3-fulllto-icf-5600gt-v14-runtime"
+          grep -nE 'march|flto|icf|FLAGS_RELEASE|CRASH_HANDLER|options=' /home/builder/pkg/PKGBUILD || true
+
+      - name: Build dux-qt-runtime package
+        shell: bash
+        run: |
+          set -euo pipefail
+          su - builder -c '
+            set -euo pipefail
+            export CCACHE_DIR="/home/builder/.cache/ccache"
+            export CCACHE_MAXSIZE="1G"
+            export CCACHE_COMPILERCHECK="content"
+            export CCACHE_SLOPPINESS="pch_defines,time_macros"
+            cd ~/pkg
+            makepkg --nodeps --noextract --clean --noconfirm
+          '
+
+      - name: Verify shared library and prepare release files
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p release
-          cp /home/builder/dux-qt-base-*.pkg.tar.zst release/
+          cp /home/builder/pkg/*.pkg.tar.zst release/
 
-          VERSION=$(basename $(ls /home/builder/dux-qt-base-*.pkg.tar.zst) | sed -E 's/^dux-qt-base-(.*)-x86_64\.pkg\.tar\.zst/\1/')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          RUNTIME_PKG="$(ls release/dux-qt-runtime-*.pkg.tar.zst | head -n1)"
+          VERSION="$(pacman -Qp "$RUNTIME_PKG" | awk '{print $2}')"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+          bsdtar -tf "$RUNTIME_PKG" | grep -E 'libdux-qt-runtime\.so'
+
+          VERIFY_DIR=/home/builder/verify
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          bsdtar -xf "$RUNTIME_PKG" -C "$VERIFY_DIR"
+          SO_FILE="$(find "$VERIFY_DIR/usr/lib" -maxdepth 1 -type f -name 'libdux-qt-runtime.so.*' | head -n1)"
+          test -n "$SO_FILE"
+
+          echo "Library & package sizes:"
+          ls -lh "$SO_FILE" "$RUNTIME_PKG"
+
+          echo "ELF hardening & RELR relocations:"
+          readelf -d "$SO_FILE" | grep -E 'RELR|BIND_NOW|SYMBOLIC' || true
+
+          if readelf -S "$SO_FILE" | grep -Eq '\.(gnu\.lto_|llvmbc)'; then
+            echo "ERROR: Unfinalized LTO bitcode/sections leaked into shared library."
+            exit 1
+          fi
+
+          echo "Zen 3 AVX2/FMA sample instructions:"
+          (set +o pipefail; objdump -d "$SO_FILE" | grep -Em 3 'vfmadd|ymm' || true)
+
+          sha256sum "$RUNTIME_PKG" > "${RUNTIME_PKG}.sha256"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Remove old assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.pkg.outputs.version }}-znver3
+        run: |
+          gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null \
+            | grep -E '^dux-qt-runtime-git|^dux-qt-base|-devel-' \
+            | while read -r a; do gh release delete-asset "$TAG" "$a" -y; done || true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
         with:
-          name: dux-qt-base-zen3
-          path: release/*.pkg.tar.zst
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.pkg.outputs.version }}-zen3
-          name: dux-qt-base ${{ steps.pkg.outputs.version }} (Zen3 Optimized)
-          files: release/*.pkg.tar.zst
+          tag_name: ${{ steps.pkg.outputs.version }}-znver3
+          name: dux-qt-runtime ${{ steps.pkg.outputs.version }} (znver3)
+          files: |
+            release/*.pkg.tar.zst
+            release/*.sha256
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
